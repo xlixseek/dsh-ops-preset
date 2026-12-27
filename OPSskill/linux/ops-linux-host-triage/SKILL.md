@@ -329,3 +329,51 @@ schedule_create(
 ## 收尾
 
 按「主机 → 采集时间 → 命令 → 关键输出」四列整理，判断要回答三问：现象是什么、证据在哪一行、下一步用哪条命令区分假设。
+
+---
+
+## C 类只读入口映射（specialized）
+
+本技能在治理规范中登记为 **C 类混合映射 / specialized**。D1–D14 的编号、主体结构、命令、判读口径、阈值、盲区、每日任务、证据落盘和 Linux 既有 `redact` 机制保持原样；不改写为 `standard-12`，不新增 G0–G8 或空章节。本技能主体为只读取证；写入、处置和配置变更不在本技能执行，原有的 L0 只读边界与三道闸门口径不变。
+
+- **动作等级与发现分级**：原文「判定阈值与分级」的 `阻断 / 高 / 中 / 低 / 观察` 是**发现严重度与处理建议优先级**，不是动作风险 `L0–L4`；`L0` 只表示本技能只读取证的动作风险。两套命名空间不得混用。原文 D7 将 `crash` 工具对 vmcore 的解析称为 L1 分析；该分析不因本映射变成 L0，本轮映射也不执行这一分析。
+- **平台与脱敏**：保留 Linux 既有 `redact` 机制及其有效安全能力（D2/D14 等输出在写入报告或粘贴聊天前脱敏；账号名/家目录使用 `<acct-N>`/`<home>`；原始完整输出仅留存受控本地目录）；不引入 Windows 脱敏实现，也不把 Linux `redact` 强加给 Windows 技能。保留容器视角、非 systemd、RHEL/Fedora/SUSE 等未覆盖边界，不把历史“部分通过/受限通过”改写为全量 PASS。
+
+### C.1 检查记录结构
+
+- 每个实际执行的检查项或子项必须有且仅有一个主状态：`正常`、`异常`、`不确定`、`未检查`、`无权限`、`不适用`、`工具缺失`、`超时或部分完成`。
+- 可附多个原因标签；`发现事实` 独立保留和计数；`验证覆盖` 独立记录。`未验证` 是验证覆盖标记，不是第九种状态。
+- 只有全部适用子项完整执行且均无异常，才可将检查项或 D 维汇总为正常；任何适用子项存在异常、阻断、未完成或未检查，不得汇总为正常；已确认的异常事实不得因阻断、超时、部分完成或组汇总而删除。
+- `未检查` = 适用检查尚未执行；`不确定` = 已执行但证据不足以判定；`未验证` = 验证覆盖不足的标记；`不适用` 必须有前提或环境证据支持，不能作为失败、无权限、工具缺失或异常的兜底。
+- 权限不足、工具缺失使用对应主状态；单一原子检查同时存在多种阻断原因时，沿用已验收治理规范的默认 `无权限 > 工具缺失`。其他阻断优先级不自行新增。
+- 异常与超时/中断同时发生时的唯一主状态优先级仍是项目负责人未决事项；本节不自行制定该优先级，不将该组合写成正常，并保留已确认异常事实与中断/超时原因。
+
+### C.2 D1–D14 入口映射
+
+下表只摘要原文已有的检查主题、判读线索和交接；不新增阈值、不重编号、不改变命令。表中“原文判读/线索”沿用原 D 节和“判定阈值与分级”，完整判读始终以原文命令与证据为准；每个 D 维及其检查项按 C.1 落唯一主状态，不按 D 编号预设正常或异常；未列出的关系不推断，也不写成“无依赖”。
+
+| D 维 | 检查主题 | 原文已有判读/线索（沿用原文） | 应落盘的最低证据字段 | 现有文本交接 |
+|---|---|---|---|---|
+| D1 | 身份与系统基线 | 原文无独立数值阈值；按“基线三问”（是谁、运行多久、你是谁）辨别；`systemd-detect-virt` 的 `docker`/`lxc` 结果属容器环境线索，`kvm` 结果属虚拟化环境线索，不得把 KVM 归入容器 | `uname -a`、`/etc/os-release`、`hostnamectl`、`uptime`、`whoami`/`id`、`sudo -n` 可用性、`date`/`timedatectl`、内核版本、`getconf LONG_BIT`、`last reboot`、`systemd-detect-virt`（记录原始结果并区分 Docker/LXC 与 KVM 类别） | 主题级：容器环境（Docker/LXC）按实际证据可交接 `ops-linux-container-triage`（原文 264 行）；KVM 虚拟化环境仅作为环境线索保留，不因识别到 KVM 自动转交容器技能，相关专项交接待核实 |
+| D2 | systemd 单元与服务 | `failed` 单元（原文“明确发现”，按影响面看中/高）；`enabled` 但 `inactive`（原文“本该在跑却没跑”）；`NRestarts` 较大（原文“反复崩”）；`ExecStart` 指向 `/tmp`、`/home`、`/var/tmp` 属来源可疑线索，先取证再定性 | `systemctl --failed`、运行/未激活服务、timer、单 unit 的 `FragmentPath`、`ExecStart`、`User`、`Group`、`Restart`、`ActiveEnterTimestamp`、`NRestarts`、`cat/show/status`（经 `redact`） | 主题级：服务生命周期→`ops-linux-service-manager`（原文 264 行） |
+| D3 | 进程与资源 | 大量 `D` 状态为 IO/存储问题信号；`Z`（僵尸）看父进程是否回收；`(deleted)` 为高价值线索；高 CPU/RSS 为原文排序关注项 | `ps` Top CPU/RSS、线程数、状态分布、`vmstat 1 3`、`/proc/loadavg`、`nproc`；可疑 PID 的 `exe`、`cwd`、`cmdline`、`status`、`PPid` | 主题级：性能→`ops-linux-perf-triage`；进程→`ops-linux-process-manager`（原文 260、262 行） |
+| D4 | 套接字与对外暴露面 | 通配地址上的 22/139/445/3389/5900/6379/3306/9200 等，叠加 D12 无来源限制为原文“高”；`ss -p` 进程列空是权限盲区，不是“无进程” | 通配监听过滤、全部监听套接字、已建立连接对端聚合、本机地址、与 D12 的交叉证据；可用时的进程身份 | 主题级：网络连通性/防火墙修复→`ops-linux-net-rescue`（原文 264 行） |
+| D5 | 文件系统、inode 与挂载 | `Avail/Size`、`IUse%/IFree%` 口径；inode 100% 是原文经典坑；阈值表根分区或 `/var` 余量 <5% 或 inode 100% 属阻断、盘余量 5–10% 与 `ro` 挂载属高 | `df -hT`、`df -i`、`lsblk`、`findmnt`（目标/源/文件系统/选项）、`/proc/mounts` 计数、限深 `du -xhd1` | 主题级：磁盘容量/清理→`ops-linux-disk-clean`；存储健康→`ops-linux-storage-manager`（原文 264 行） |
+| D6 | 内存、swap 与 OOM | `MemAvailable` 而非仅 `MemFree`；`SwapFree` 持续下降且 `pswpin/pswpout` 增长=真换页；OOM killer 事件可解释服务消失；阈值表 24h OOM kill 属高 | `free -m`、`/proc/meminfo` 关键字段、`vmstat 1 3`、`/proc/pressure/memory`、`vm.swappiness`/`overcommit_memory`、有界 OOM 日志 | 主题级：性能/内存/OOM→`ops-linux-perf-triage`（原文 260 行） |
+| D7 | 内核、panic 与崩溃证据 | `--list-boots` 不连续是原文非正常重启直接证据；`panic` 无 `kdump` 属“观察+建议配 kdump”；`vmcore` 是主证据；阈值表 24h panic/非正常重启属高 | `dmesg` 尾部与 panic/Oops 过滤、当前/上一 boot 的有限 `journalctl -k`、`--list-boots`、`/var/crash`/`/var/spool/abrt`、`kdump`/panic 参数、`mce`/`EDAC` 日志 | 原文未列；是否有专项交接待核实 |
+| D8 | 内核模块与驱动面 | 树外/非发行版路径模块与崩溃栈相关时先记版本与签名（原文线索）；改 `blacklist` 属 L4，不在取证内 | `lsmod` 清单/计数、`modinfo` 的 `filename`/`license`/`vermagic`/`sig_id`、`/etc/modprobe.d` 条目、`dkms status`、内核版本、树外模块路径 | 原文未列；是否有专项交接待核实 |
+| D9 | 日志与审计 | `Failed password` 按来源 IP 聚合用于区分爆破/手误；`auditd` 未运行是审计盲区，不是结论；阈值表 24h 同来源错误 ≥3 次属中 | 24h journal 错误、按来源/单元聚合、目标 unit 日志、`/var/log` 概览、限深 `du`、失败登录聚合、`lastb`/`last`、`auditd`/`auditctl` | 主题级：登录/安全审计→`ops-linux-security-audit`（原文 263 行） |
+| D10 | cron、timers 与 at | cron 中出现 curl 接 bash、base64、`/dev/tcp` 为原文高价值线索；只记路径与原文片段，不执行 | timer 列表、当前/系统 crontab、`/etc/cron.*`、`atq`、`/var/spool/at`、限定目录的 grep 命中 | 主题级：定时任务→`ops-linux-scheduler`（原文 264 行） |
+| D11 | 网络、DNS、代理与时间同步 | 时间偏差 >5 分钟会连带认证/TLS/日志问题；`127.0.0.53` 是本地存根，不等于 DNS 正常，必须看上游 | `ip -br` 地址/路由/IPv6、`resolv.conf`、`resolvectl`、`getent`/`dig`/`nslookup`、代理环境/系统设置、`ss -s`、`/proc/net/dev`、`timedatectl`、`chronyc`、NTP 服务状态 | 主题级：网络连通性→`ops-linux-net-rescue`（原文 264 行） |
+| D12 | 防火墙与规则收敛 | `policy ACCEPT` 且无显式 drop 等于主机层无收敛（原文记“观察”，上游未知）；多种防火墙工具并存且互相覆盖属配置漂移，只记清单不改 | `nft list ruleset`、`iptables-save`/`ip6tables-save`、`ufw status verbose`、`firewall-cmd`、启用状态、policy 与显式 drop/reject 证据 | 主题级：防火墙策略→`ops-linux-security-audit`；防火墙修复→`ops-linux-net-rescue`（原文 263–264 行） |
+| D13 | 包管理、补丁与内核版本 | `reboot-required` 存在是补丁半装；运行内核较旧；原文阈值：未重启属中、运行内核落后已装 ≥2 版本属低；`dnf --cacheonly` 无缓存/无权限/缺工具不自动刷新 | `/etc/os-release`、`apt-get -s upgrade` 尾部、`reboot-required` 文件、`dnf --cacheonly`、`rpm`/`dpkg` 抽样、apt/dnf 源目录、已装内核与 `uname -r` | D13 原文明确：DNF/RPM 与 ZYPP/RPM 的锁/仓库/更新/补丁明细→`ops-linux-package-manager`（原文 234 行）；主题级：补丁基线→`ops-linux-security-audit`（263 行） |
+| D14 | 账号、权限与强制访问控制 | `PermitRootLogin yes` + `PasswordAuthentication yes` + SSH 公网暴露为原文高；SELinux/AppArmor `disabled`/未加载为观察；密码状态只输出计数，不读 `/etc/shadow`；无输出记无权限/工具缺失，不写正常 | 账户占位符与 UID、`passwd -S` 分类计数、sudo/wheel 成员计数、`visudo -c`、sudoers.d 列表、`sshd -T`（经 `redact`）、限深 `authorized_keys`、SUID/世界可写扫描、SELinux/AppArmor 状态 | 主题级：账户/SSH/安全→`ops-linux-security-audit`（原文 263 行） |
+
+表内“主题级”关系来自原文第 258–265 行的 P1/P2 主题交接，**是文本转交、路由或引用，不是运行时模块调用，也不是逐 D 维的一对一硬绑定**；未在原文或可核实技能正文中出现的关系不推断。与 `ops-linux-quick-triage` 的交接以 Quick 正文为准（Quick→Host：不替代 14 维，疑点转本技能，分级沿用本技能阈值）；本技能不反向声明为 Host→Quick 依赖。未列出的关系仍待完整反向引用核查，不能写成“无依赖”。
+
+### C.3 证据与验证覆盖
+
+- 每条证据至少记录来源主机、用户、命令或数据源、时间、平台/版本、退出状态、截断/脱敏情况和原始证据位置；每个 D 维/子项记录主状态、原因标签、发现事实和验证覆盖。
+- 当前验证边界（治理登记）：本技能有独立矩阵 `docs/linux-host-triage-test-matrix.md`。历史动态证据为 **2026-12-26** Ubuntu 24.04.3 LTS Server（内核 `6.8.0-155-generic`，systemd 255.4）上的 root 与 uid 1000 只读实测；版本基线 `0.2.0-alpha.3`，首轮代码基线 `5be590f355ff7ba6c7ebee1a28987513df729dbd`，修复回归基于 `89b767e6e66c88af06a22dfe6da92a3bc9adb291` + 专项修复2；实际快照 `pre-stage4-sec-container-20261223T1235`（预设 `pre-linux-host-triage-01..04` 不存在，已记录快照偏差）。阶段 1 历史口径为“已执行 / 受限通过”；矩阵当前为**部分通过**：T07–T10、T15–T17 共 7 项通过，T01、T02–T06、T11–T14、T18 共 11 项部分通过，0 项失败；未全量 PASS。4 项命令边界/脱敏缺陷已于 2026-12-26 修复并进行聚焦回归（T08/T10/T15/T16 复测通过，T17 边界复核通过）；T01 端到端未重跑，仍为部分通过。
+- 本轮代码映射不新增或重放动态测试，不改变上述矩阵状态；历史证据不得写成当前重测结果。未覆盖边界包括：failed/inactive/restart unit 夹具、D/Z/`(deleted)`/高 CPU-RSS 进程夹具、测试监听端口、loop/inode 压力、OOM/panic 夹具、测试 cron/timer、测试账户/sshd 配置、防火墙 drop/reject 规则、DNS/代理/时间偏差夹具；无 docker/podman，容器视角未验证；RHEL/Fedora/SUSE、真实非 systemd、其他 systemd 发行版、Windows 与生产数据不在本批通过范围。
+- 输出中区分 `本轮证据` 与 `历史证据`；不得把历史证据写成当前重测，不得把未执行、未检查、未验证或盲区写成正常。
