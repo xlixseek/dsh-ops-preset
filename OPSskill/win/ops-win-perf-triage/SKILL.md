@@ -130,13 +130,28 @@ Get-Service | Where-Object StartType -eq 'Automatic' | Select-Object Name, Displ
 
 ```powershell
 # 开机/关机耗时事件（只读，最近 5 次）
+# P5 对应历史事件样本中与“启动持续时间”一致的属性值；其他 Windows 版本的事件结构未验证。
+# 属性不存在、为空或转换失败时输出空值，不得当成 0；Degradation 的字段名/索引/语义仍为 [待核实]。
 Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; Id=100} -MaxEvents 5 -ErrorAction SilentlyContinue |
-  Select-Object TimeCreated, @{n='BootMs';e={($_.Properties[3].Value)}}, @{n='Degradation';e={($_.Properties[4].Value)}}
+  ForEach-Object {
+    $p = $_.Properties
+    $bootMs = $null
+    if ($null -ne $p -and $p.Count -gt 5 -and $null -ne $p[5].Value) {
+      try { $bootMs = [double]$p[5].Value } catch { $bootMs = $null }
+    }
+    [pscustomobject]@{
+      TimeCreated = $_.TimeCreated
+      BootMs = $bootMs
+      Degradation = '未取得（字段语义[待核实]）'
+    }
+  }
 powercfg /getactivescheme
 ```
 
 - 有「开机 2 分钟」投诉时，先看这条事件的 `BootMs` 是否真慢，再对照 §4 的自启数量；事件缺失就说明该日志被关，记盲区。
 - 节能/平衡计划在笔记本上更省电但更卡；改计划属 L2，先给证据（是不是 `Power saver`）。
+- `BootMs` 取启动事件 `Properties[5]` 的数值：W-01 保存的 Event ID 100 历史样本中，该属性值在两条样本里分别与事件消息显示的启动持续时间一致（33392 ms、26518 ms）；若属性不存在、为空或数值转换失败，输出空值并记盲区，不当作 0。该属性结构只在上述 Windows 10 样本中核对过，其他 Windows 版本未验证，不能据此宣称通用字段映射。
+- `Degradation` 的字段名、索引和语义仍为 `[待核实]`：命令固定输出“未取得（字段语义[待核实]）”，不把任何未证实属性当作降级布尔值，也不据此判断是否发生降级。取得原始事件 XML 字段名及语义证据后再另行修订。
 
 ### 6. 温度与降频（能测就测，测不到就写盲区）
 
@@ -166,7 +181,9 @@ $paths = @(
 )
 $samples = Get-Counter -Counter $paths -SampleInterval 2 -MaxSamples 3 -ErrorAction SilentlyContinue
 $all = @($samples | ForEach-Object { $_.CounterSamples })
-$diskStats = $all | Where-Object Path -match '^\\physicaldisk\\' |
+# Get-Counter 的 Path 是完整路径 \\<host>\physicaldisk(...)\... / \\<host>\process(...)\...；
+# 按对象名段匹配，不能假设路径以 \physicaldisk\ 或 \process\ 开头。
+$diskStats = $all | Where-Object { $_.Path -match '(?i)\\physicaldisk\(' } |
   Group-Object InstanceName, Path | ForEach-Object {
     [pscustomobject]@{
       Instance = $_.Group[0].InstanceName
@@ -174,7 +191,7 @@ $diskStats = $all | Where-Object Path -match '^\\physicaldisk\\' |
       Avg      = ($_.Group | Measure-Object CookedValue -Average).Average
     }
   }
-$topProcIo = $all | Where-Object { $_.Path -match '^\\process\\' -and $_.InstanceName -ne '_total' } |
+$topProcIo = $all | Where-Object { $_.Path -match '(?i)\\process\(' -and $_.InstanceName -ne '_total' } |
   Group-Object InstanceName | ForEach-Object {
     [pscustomobject]@{ Instance=$_.Name; AvgMBps=[math]::Round((($_.Group | Measure-Object CookedValue -Average).Average)/1MB,2) }
   } | Sort-Object AvgMBps -Descending | Select-Object -First 10
@@ -184,8 +201,9 @@ $topProcIo = $all | Where-Object { $_.Path -match '^\\process\\' -and $_.Instanc
 - 判读以延迟、队列、IOPS 和时间窗交叉为主：活动时间高不等于盘坏；仅在延迟升高、队列持续偏高或 IOPS 异常且与用户卡顿时间重合时提示磁盘压力。阈值只能作线索，须与介质类型（HDD/NVMe/RAID/虚拟盘）和基线对比，不写“坏盘/坏道”。
 - `IO Data Bytes/sec` 是所有 I/O（文件、网络、管道等）的进程级总量，不是“某进程对某物理盘”的实时 IOPS；`Process(*)` 也不能可靠映射 PID 或同名多实例。只能写“同一时间窗的总体 I/O 排行与磁盘压力关联线索”；要做逐进程-逐盘归因，须说明需要 ETW/Resource Monitor 等额外证据，不在本技能 L0 自动执行。
 - 组合采样失败、实例缺失或采样不足时写“未检查/不确定（采样不足或工具缺失）”；不得用 `_Total` 一项代替所有物理盘，也不得改用常驻采样。
+- 本节按 `Get-Counter` 返回的完整 Path 中的对象名段匹配（`\physicaldisk(` / `\process(`），不假设路径以该段开头；该过滤按 W-01 保存的 Windows 10 完整路径样本静态修正，未重新运行动态采样。
 
-测试矩阵：`docs/win-perf-triage-test-matrix.md`（2026-12-25 W-01 已在 Windows 10 Enterprise LTSC 2019 隔离 VM 以管理员 PS5.1 + PS7.5 执行，部分完成、未全量 PASS；非管理员、多物理盘、Windows 11 与 Server 未执行；实际快照 `pre-win-update-rescue`，预设 `pre-win-perf-triage` 不存在；逐项结果见矩阵 §8）。
+测试矩阵：`docs/win-perf-triage-test-matrix.md`（2026-12-25 W-01 已在 Windows 10 Enterprise LTSC 2019 隔离 VM 以管理员 PS5.1 + PS7.5 执行，部分完成、未全量 PASS；非管理员、多物理盘、Windows 11 与 Server 未执行；实际快照 `pre-win-update-rescue`，预设 `pre-win-perf-triage` 不存在；逐项结果见矩阵 §8）。2026-12-30 的 P1-04 单文件修订只做静态修正，未重新执行 W-01，也未修改测试矩阵或外部测试；矩阵中的历史结果只代表修订前版本，不能作为修订后通过证据。
 
 ## 三、判定表
 
