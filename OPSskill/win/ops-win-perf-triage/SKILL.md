@@ -57,11 +57,11 @@ Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLog
 - 内存「可用」低于总量 10% 且磁盘活动时间高 → 换页瓶颈；`LoadPercentage` 只是瞬时值，别拿它代表「一直很卡」。
 - 磁盘活动时间长期 > 80% + 队列 > 2 → 磁盘瓶颈，继续看 §2 的 IO 大户。
 
-### 2. Top 进程（CPU / 内存 / IO 三张榜）
+### 2. Top 进程（CPU / 内存双榜 / IO）
 
 ```powershell
-# 2.1 累计 CPU（口径：进程启动至今的 CPU 秒数，不是当前占用率）
-Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 ProcessName, Id, @{n='CPUSec';e={[math]::Round($_.CPU,1)}}, @{n='WorkSetMB';e={[math]::Round($_.WorkingSet64/1MB,0)}}
+# 2.1 累计 CPU（口径：进程启动至今的 CPU 秒数，不是当前占用率；内存列按十进制 MB 展示）
+Get-Process | Sort-Object CPU -Descending | Select-Object -First 15 ProcessName, Id, @{n='CPUSec';e={[math]::Round($_.CPU,1)}}, @{n='WorkSetMB';e={($_.WorkingSet64 / 1000000).ToString('F2',[Globalization.CultureInfo]::InvariantCulture)}}
 
 # 2.2 当前 CPU 占用（按进程名聚合，3 次采样取均值）
 Get-Counter '\Process(*)\% Processor Time' -SampleInterval 1 -MaxSamples 3 -ErrorAction SilentlyContinue |
@@ -70,14 +70,163 @@ Get-Counter '\Process(*)\% Processor Time' -SampleInterval 1 -MaxSamples 3 -Erro
     [pscustomobject]@{ Proc=$_.Name; AvgPct=[math]::Round(($_.Group | Measure-Object CookedValue -Average).Average / [Environment]::ProcessorCount,1) }
   } | Sort-Object AvgPct -Descending | Select-Object -First 15
 
-# 2.3 内存与磁盘 IO 大户
-Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 ProcessName, Id, @{n='WorkSetMB';e={[math]::Round($_.WorkingSet64/1MB,0)}}
+# 2.3 内存双榜（同一次进程快照）与磁盘 IO 大户
+$memSnapshot = @()
+$memErrors = @()
+try {
+  $memSnapshot = @(Get-Process -ErrorAction SilentlyContinue -ErrorVariable +memErrors)
+} catch {
+  $memErrors += $_
+}
+$memInstances = @()
+$memFailedProperties = @()
+$memFailedInstances = 0
+$memPermissionBlock = $false
+$memToolMissing = $false
+$memOtherError = $false
+foreach ($err in $memErrors) {
+  if ([string]$err.CategoryInfo.Category -match 'PermissionDenied|SecurityError|AuthenticationError') {
+    $memPermissionBlock = $true
+  } elseif ($err.Exception -is [System.Management.Automation.CommandNotFoundException]) {
+    $memToolMissing = $true
+  } else {
+    $memOtherError = $true
+  }
+}
+# 属性读取权限阻断：只采用可验证的权限类别、异常类型或可靠错误码，链检查限深且自身受保护。
+function Test-OpsWinPerfMemoryAccessDenied {
+  param([System.Management.Automation.ErrorRecord]$ErrorRecord)
+  try {
+    if ([string]$ErrorRecord.CategoryInfo.Category -match 'PermissionDenied|SecurityError|AuthenticationError') { return $true }
+  } catch { }
+  try {
+    $memException = $ErrorRecord.Exception
+    $depth = 0
+    while ($null -ne $memException -and $depth -lt 8) {
+      if ($memException -is [System.UnauthorizedAccessException] -or $memException -is [System.Security.SecurityException]) { return $true }
+      if ($memException -is [System.ComponentModel.Win32Exception]) {
+        try {
+          if ($memException.NativeErrorCode -eq 5 -or $memException.HResult -eq -2147024891) { return $true }
+        } catch { }
+      }
+      $depth++
+      try { $memException = $memException.InnerException } catch { break }
+    }
+  } catch { return $false }
+  return $false
+}
+# 逐个读取属性；属性读取异常或必需字段缺失的实例计入失败覆盖，不纳入两榜。
+foreach ($proc in $memSnapshot) {
+  $memPropsFailed = @()
+  $memName = $null
+  $memId = $null
+  $memWs = $null
+  try {
+    $memName = [string]$proc.ProcessName
+  } catch {
+    $memPropsFailed += 'ProcessName'
+    if (Test-OpsWinPerfMemoryAccessDenied $_) { $memPermissionBlock = $true }
+    elseif ($_.Exception -is [System.Management.Automation.CommandNotFoundException]) { $memToolMissing = $true }
+    else { $memOtherError = $true }
+  }
+  $memIdRaw = $null
+  try {
+    $memIdRaw = $proc.Id
+  } catch {
+    $memPropsFailed += 'Id'
+    if (Test-OpsWinPerfMemoryAccessDenied $_) { $memPermissionBlock = $true }
+    elseif ($_.Exception -is [System.Management.Automation.CommandNotFoundException]) { $memToolMissing = $true }
+    else { $memOtherError = $true }
+  }
+  if ($null -eq $memIdRaw) {
+    $memPropsFailed += 'Id'
+  } else {
+    try { $memId = [int]$memIdRaw } catch { $memPropsFailed += 'Id'; $memOtherError = $true }
+  }
+  $memWsRaw = $null
+  try {
+    $memWsRaw = $proc.WorkingSet64
+  } catch {
+    $memPropsFailed += 'WorkingSet64'
+    if (Test-OpsWinPerfMemoryAccessDenied $_) { $memPermissionBlock = $true }
+    elseif ($_.Exception -is [System.Management.Automation.CommandNotFoundException]) { $memToolMissing = $true }
+    else { $memOtherError = $true }
+  }
+  if ($null -eq $memWsRaw) {
+    $memPropsFailed += 'WorkingSet64'
+  } else {
+    try { $memWs = [int64]$memWsRaw } catch { $memPropsFailed += 'WorkingSet64'; $memOtherError = $true }
+  }
+  if ($memPropsFailed.Count -gt 0) {
+    $memFailedInstances++
+    $memFailedProperties += $memPropsFailed
+    continue
+  }
+  if ([string]::IsNullOrWhiteSpace($memName)) { $memName = '<unknown>' }
+  $memInstances += [pscustomobject]@{ ProcessName = $memName; PID = $memId; WorkingSet64 = $memWs }
+}
+$memSuccessCount = $memInstances.Count
+$memTotalCount = $memSnapshot.Count
+$memCauseTags = @()
+if ($memPermissionBlock) { $memCauseTags += '权限阻断' }
+if ($memToolMissing) { $memCauseTags += '工具缺失' }
+if ($memFailedInstances -gt 0) { $memCauseTags += '属性读取失败' }
+if ($memOtherError) { $memCauseTags += '其他错误' }
+$memState = '正常'
+$memReason = ''
+if ($memTotalCount -eq 0) {
+  if ($memPermissionBlock) { $memState = '无权限' }
+  elseif ($memToolMissing) { $memState = '工具缺失' }
+  else { $memState = '不确定' }
+  if ($memCauseTags.Count -eq 0) { $memCauseTags += '空进程快照' }
+  $memReason = $memCauseTags -join '；'
+} elseif ($memSuccessCount -eq 0) {
+  if ($memPermissionBlock) { $memState = '无权限' }
+  elseif ($memToolMissing) { $memState = '工具缺失' }
+  else { $memState = '不确定' }
+  if ($memCauseTags.Count -eq 0) { $memCauseTags += '进程实例属性读取失败' }
+  $memReason = $memCauseTags -join '；'
+} elseif ($memSuccessCount -lt $memTotalCount -or $memPermissionBlock -or $memToolMissing -or $memOtherError) {
+  $memState = '超时或部分完成'
+  $memReason = (@('部分完成') + $memCauseTags) -join '；'
+}
+[pscustomobject]@{
+  MemorySnapshotState = $memState
+  Reason = $memReason
+  FailedInstanceCount = $memFailedInstances
+  FailedProperties = (@($memFailedProperties | Sort-Object -Unique) -join ',')
+  GetProcessErrorCount = $memErrors.Count
+  VerificationCoverage = ('Get-Process 返回 {0} 个实例；成功读取 {1} 个；属性读取失败 {2} 个；Get-Process 错误 {3} 条' -f $memTotalCount, $memSuccessCount, $memFailedInstances, $memErrors.Count)
+}
+if ($memSuccessCount -gt 0) {
+  $memAggregate = $memInstances | Group-Object ProcessName | ForEach-Object {
+    [pscustomobject]@{
+      ProcessName = $_.Name
+      InstanceCount = $_.Count
+      RawBytes = ($_.Group | Measure-Object -Property WorkingSet64 -Sum).Sum
+    }
+  }
+  $memAggregateTop = $memAggregate |
+    Sort-Object @{Expression='RawBytes';Descending=$true}, @{Expression='ProcessName';Descending=$false} |
+    Select-Object -First 15 ProcessName, @{n='实例数量';e={$_.InstanceCount}}, @{n='WorkingSet64汇总MB';e={($_.RawBytes / 1000000).ToString('F2',[Globalization.CultureInfo]::InvariantCulture)}}
+  $memInstanceTop = $memInstances |
+    Sort-Object @{Expression='WorkingSet64';Descending=$true}, @{Expression='ProcessName';Descending=$false}, @{Expression='PID';Descending=$false} |
+    Select-Object -First 15 ProcessName, PID, @{n='WorkingSet64MB';e={($_.WorkingSet64 / 1000000).ToString('F2',[Globalization.CultureInfo]::InvariantCulture)}}
+  '同名聚合榜（同名进程实例 WorkingSet64 汇总值，Top 15）'
+  $memAggregateTop | Format-Table -AutoSize
+  '实例榜（单实例 WorkingSet64，Top 15）'
+  $memInstanceTop | Format-Table -AutoSize
+}
 Get-Counter '\Process(*)\IO Data Bytes/sec' -SampleInterval 1 -MaxSamples 2 -ErrorAction SilentlyContinue |
   ForEach-Object { $_.CounterSamples } | Where-Object InstanceName -ne '_total' |
   Sort-Object CookedValue -Descending | Select-Object -First 10 InstanceName, @{n='MBps';e={[math]::Round($_.CookedValue/1MB,2)}}
 ```
 
-- 同一进程多实例（`chrome`、`msedge`、`WeChat`）要按名字合并看总量，否则会误判「每个都不高」。
+- **内存双榜口径**：两张榜均取自同一次 `$memSnapshot`，主指标为 `WorkingSet64`；按 `ProcessName` 分组，同名实例的原始 `WorkingSet64` 求和。同名聚合榜与实例榜各自独立取 Top 15，不得先截取实例榜再聚合。
+- **排序与并列**：同名聚合榜按未经换算、未经舍入的汇总原始字节值降序，原始值相同时按 `ProcessName` 升序；实例榜按未经换算、未经舍入的单实例 `WorkingSet64` 降序，原始值相同时按 `ProcessName` 升序、再按 PID 升序。显示值相同但原始字节值不同，不属于并列。
+- **必含字段**：同名聚合榜为 `ProcessName`、实例数量、同名进程实例 `WorkingSet64` 汇总值（MB）；实例榜为 `ProcessName`、PID、单实例 `WorkingSet64`（MB）。聚合值仅称为“同名进程实例 WorkingSet64 汇总值”，不得称为独占物理内存；共享页面可能被多个实例重复计入，汇总值不可直接解释为独占内存。
+- **单位与精度**：只在最终展示时换算一次，`MB = WorkingSet64 / 1,000,000`，固定两位小数；排序在换算和舍入前完成，格式化不得改变 Top 15 的实际排名。
+- **异常与采集边界**：`ProcessName` 读取成功但缺失/空白时归入 `<unknown>` 分组，不静默丢弃；逐个读取 `ProcessName`/`Id`/`WorkingSet64` 时捕获访问与转换异常，读取失败或关键值为空的实例计入失败实例数与失败属性，不进入两张榜单并必须披露；空快照不生成正常的零占用排行榜。原因标签区分权限阻断、工具缺失、属性读取失败与其他错误，原因不可可靠识别时主状态记“不确定”；状态对象同时保留主状态、原因标签、失败事实与验证覆盖。异常状态沿用既有八状态和治理规范契约，不新增状态名，也不输出完整异常文本。
 - `% Processor Time` 在多核机器上单进程可超过 100%，除以逻辑核数才是任务管理器口径，报告里注明用了哪种。
 
 ### 3. 进程人话翻译（能不能关）
@@ -203,7 +352,7 @@ $topProcIo = $all | Where-Object { $_.Path -match '(?i)\\process\(' -and $_.Inst
 - 组合采样失败、实例缺失或采样不足时写“未检查/不确定（采样不足或工具缺失）”；不得用 `_Total` 一项代替所有物理盘，也不得改用常驻采样。
 - 本节按 `Get-Counter` 返回的完整 Path 中的对象名段匹配（`\physicaldisk(` / `\process(`），不假设路径以该段开头；该过滤按 W-01 保存的 Windows 10 完整路径样本静态修正，未重新运行动态采样。
 
-测试矩阵：`docs/win-perf-triage-test-matrix.md`（2026-12-25 W-01 已在 Windows 10 Enterprise LTSC 2019 隔离 VM 以管理员 PS5.1 + PS7.5 执行，部分完成、未全量 PASS；非管理员、多物理盘、Windows 11 与 Server 未执行；实际快照 `pre-win-update-rescue`，预设 `pre-win-perf-triage` 不存在；逐项结果见矩阵 §8）。2026-12-30 的 P1-04 单文件修订只做静态修正，未重新执行 W-01，也未修改测试矩阵或外部测试；矩阵中的历史结果只代表修订前版本，不能作为修订后通过证据。
+测试矩阵：`docs/win-perf-triage-test-matrix.md`（2026-12-25 W-01 已在 Windows 10 Enterprise LTSC 2019 隔离 VM 以管理员 PS5.1 + PS7.5 执行，部分完成、未全量 PASS；非管理员、多物理盘、Windows 11 与 Server 未执行；实际快照 `pre-win-update-rescue`，预设 `pre-win-perf-triage` 不存在；逐项结果见矩阵 §8）。2026-12-30 的 P1-04 单文件修订只做静态修正，未重新执行 W-01，也未修改测试矩阵或外部测试；矩阵中的历史结果只代表修订前版本，不能作为修订后通过证据。2026-12-31 的 Memory 双榜修订同样只做静态修正，未重新执行 W-01、未修改测试矩阵或外部测试；W-01 历史结果仅代表修订前版本，不得作为本次 Memory 修订后的动态功能验证证据。
 
 ## 三、判定表
 
@@ -218,7 +367,7 @@ $topProcIo = $all | Where-Object { $_.Path -match '(?i)\\process\(' -and $_.Inst
 
 ## 四、报告结构
 
-`perf_triage-<TAG>-<YYYY-MM-DD>.md`，八节：①一句话结论 ②总体负载（CPU/内存计数均值与按物理盘延迟/IOPS/队列）③Top 进程三榜（注明口径与同窗 I/O 关联）④进程人话翻译（只列用户问到的与 Top 15）⑤自启分类清单（系统/驱动硬件/第三方）⑥开机耗时与电源计划 ⑦盲区（WMI 不可用、权限不足、采样太短、实例未映射）⑧建议动作（按对应风险分级；结束进程按 `ops-win-process-manager` 的 L2–L4，每条带回滚/复验）。
+`perf_triage-<TAG>-<YYYY-MM-DD>.md`，八节：①一句话结论 ②总体负载（CPU/内存计数均值与按物理盘延迟/IOPS/队列）③Top 进程（CPU / 内存同名聚合榜与实例榜 / 磁盘 I/O；注明口径与同窗 I/O 关联）④进程人话翻译（只列用户问到的与 Top 15）⑤自启分类清单（系统/驱动硬件/第三方）⑥开机耗时与电源计划 ⑦盲区（WMI 不可用、权限不足、采样太短、实例未映射）⑧建议动作（按对应风险分级；结束进程按 `ops-win-process-manager` 的 L2–L4，每条带回滚/复验）。
 
 ## 五、处置动作定级与三道闸门
 
